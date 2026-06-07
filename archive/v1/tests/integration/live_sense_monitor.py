@@ -1,39 +1,105 @@
 #!/usr/bin/env python3
 """
-Live WiFi sensing monitor — collects RSSI from Windows WiFi and classifies
-presence/motion in real-time using the ADR-013 commodity sensing pipeline.
+Live WiFi sensing monitor — collects RSSI from your machine's own WiFi adapter
+and classifies presence/motion in real-time using the ADR-013 commodity
+sensing pipeline. No ESP32 required: this is the "laptop-only" sensing mode.
+
+The collector is selected automatically for the host platform (ADR-049):
+    - macOS:   MacosWifiCollector   (CoreWLAN via the bundled Swift helper)
+    - Windows: WindowsWifiCollector (``netsh wlan show interfaces``)
+    - Linux:   LinuxWifiCollector   (/proc/net/wireless + ``iw``)
+    - fallback: SimulatedCollector  (deterministic synthetic signal)
 
 Usage:
+    # Auto-detect the platform collector (recommended):
     python v1/tests/integration/live_sense_monitor.py
+
+    # Force a specific source / sample rate / sensitivity:
+    python v1/tests/integration/live_sense_monitor.py --source macos --rate 10
+    python v1/tests/integration/live_sense_monitor.py --source simulated
+
+macOS notes:
+    - Requires Xcode Command Line Tools (`xcode-select --install`) the first
+      run — the Swift helper (`mac_wifi.swift`) is compiled automatically.
+    - CoreWLAN's `rssiValue()` may report 0 unless the process has WiFi/Location
+      access; grant it if RSSI looks flat at 0 dBm.
 
 Walk around the room (especially between laptop and router) to trigger detection.
 Press Ctrl+C to stop.
 """
+import argparse
+import os
 import sys
 import time
 
-from v1.src.sensing.rssi_collector import WindowsWifiCollector
+# Make the script runnable directly (python v1/tests/integration/live_sense_monitor.py)
+# by ensuring the `archive/` root — which holds the `v1` package — is importable.
+_ARCHIVE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+if _ARCHIVE_ROOT not in sys.path:
+    sys.path.insert(0, _ARCHIVE_ROOT)
+
+from v1.src.sensing.rssi_collector import create_collector
 from v1.src.sensing.feature_extractor import RssiFeatureExtractor
 from v1.src.sensing.classifier import PresenceClassifier
 
-SAMPLE_RATE = 2.0       # Hz (netsh is slow, 2 Hz is practical max)
 WINDOW_SEC = 15.0        # Analysis window
 REPORT_INTERVAL = 3.0    # Print classification every N seconds
 
 
-def main():
-    collector = WindowsWifiCollector(interface="Wi-Fi", sample_rate_hz=SAMPLE_RATE)
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Live WiFi presence/motion monitor (laptop-only, ADR-013).",
+    )
+    parser.add_argument(
+        "--source", default="auto",
+        choices=["auto", "macos", "windows", "linux", "simulated"],
+        help="WiFi collector to use (default: auto-detect for this platform).",
+    )
+    parser.add_argument(
+        "--rate", type=float, default=10.0,
+        help="Target sample rate in Hz (default: 10). Windows netsh is capped "
+             "to ~2 Hz internally regardless of this value.",
+    )
+    parser.add_argument(
+        "--interface", default="wlan0",
+        help="WiFi interface name (Linux/Windows only; ignored on macOS).",
+    )
+    parser.add_argument(
+        "--presence-threshold", type=float, default=0.3,
+        help="RSSI variance threshold for presence (default: 0.3, tuned for "
+             "quantized RSSI sources).",
+    )
+    parser.add_argument(
+        "--motion-threshold", type=float, default=0.05,
+        help="Motion-band energy threshold (default: 0.05).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
+    collector = create_collector(
+        preferred=args.source,
+        interface=args.interface,
+        sample_rate_hz=args.rate,
+    )
+    # The chosen collector may clamp the requested rate (e.g. Windows netsh),
+    # so read it back for accurate window sizing and reporting.
+    sample_rate = collector.sample_rate_hz
+
     extractor = RssiFeatureExtractor(window_seconds=WINDOW_SEC)
     classifier = PresenceClassifier(
-        presence_variance_threshold=0.3,   # Lower threshold for netsh quantization
-        motion_energy_threshold=0.05,
+        presence_variance_threshold=args.presence_threshold,
+        motion_energy_threshold=args.motion_threshold,
     )
 
     print("=" * 65)
     print("  WiFi-DensePose Live Sensing Monitor (ADR-013)")
-    print("  Pipeline: WindowsWifiCollector -> Extractor -> Classifier")
+    print(f"  Pipeline: {type(collector).__name__} -> Extractor -> Classifier")
     print("=" * 65)
-    print(f"  Sample rate:  {SAMPLE_RATE} Hz")
+    print(f"  Platform:     {sys.platform}")
+    print(f"  Sample rate:  {sample_rate} Hz")
     print(f"  Window:       {WINDOW_SEC}s")
     print(f"  Report every: {REPORT_INTERVAL}s")
     print()
