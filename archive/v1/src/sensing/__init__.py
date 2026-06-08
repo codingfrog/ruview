@@ -23,9 +23,11 @@ are required.
 
 from v1.src.sensing.rssi_collector import (
     LinuxWifiCollector,
+    MacosWifiCollector,
     SimulatedCollector,
     WindowsWifiCollector,
     WifiSample,
+    create_collector,
 )
 from v1.src.sensing.feature_extractor import (
     RssiFeatureExtractor,
@@ -44,9 +46,11 @@ from v1.src.sensing.backend import (
 
 __all__ = [
     "LinuxWifiCollector",
+    "MacosWifiCollector",
     "SimulatedCollector",
     "WindowsWifiCollector",
     "WifiSample",
+    "create_collector",
     "RssiFeatureExtractor",
     "RssiFeatures",
     "PresenceClassifier",
