@@ -57,7 +57,7 @@ use vital_signs::{VitalSignDetector, VitalSigns};
 
 // ADR-022 Phase 3: Multi-BSSID pipeline integration
 use wifi_densepose_wifiscan::parse_netsh_output as parse_netsh_bssid_output;
-use wifi_densepose_wifiscan::{BssidRegistry, WindowsWifiPipeline};
+use wifi_densepose_wifiscan::{BssidObservation, BssidRegistry, WindowsWifiPipeline};
 
 // Accuracy sprint: Kalman tracker, multistatic fusion, field model
 use wifi_densepose_signal::ruvsense::field_model::{CalibrationStatus, FieldModel};
@@ -2214,6 +2214,197 @@ fn parse_netsh_interfaces_output(output: &str) -> Option<(f64, f64, String)> {
     }
 }
 
+/// Shared post-scan processing for the multi-BSSID WiFi paths (Windows `netsh`
+/// and macOS CoreWLAN). Given a non-empty set of BSSID observations it runs the
+/// ADR-022 registry + enhanced pipeline, extracts features/vitals, and
+/// broadcasts a `SensingUpdate`. Both `windows_wifi_task` and `macos_wifi_task`
+/// feed it identical `BssidObservation` data, so the heavy logic lives once.
+async fn process_multi_bssid_tick(
+    state: &SharedState,
+    registry: &mut BssidRegistry,
+    pipeline: &mut WindowsWifiPipeline,
+    observations: Vec<BssidObservation>,
+    seq: u32,
+    tick_ms: u64,
+) {
+    let obs_count = observations.len();
+
+    // Derive SSID from the first observation for the source label.
+    let ssid = observations
+        .first()
+        .map(|o| o.ssid.clone())
+        .unwrap_or_else(|| "Unknown".into());
+
+    // ── Step 1: Feed observations into registry ──────────────────
+    registry.update(&observations);
+    let multi_ap_frame = registry.to_multi_ap_frame();
+
+    // ── Step 2: Run enhanced pipeline ────────────────────────────
+    let enhanced = pipeline.process(&multi_ap_frame);
+
+    // ── Step 3: Build backward-compatible Esp32Frame ─────────────
+    let first_rssi = observations.first().map(|o| o.rssi_dbm).unwrap_or(-80.0);
+    let _first_signal_pct = observations.first().map(|o| o.signal_pct).unwrap_or(40.0);
+
+    let frame = Esp32Frame {
+        magic: 0xC511_0001,
+        node_id: 0,
+        n_antennas: 1,
+        n_subcarriers: obs_count.min(255) as u8,
+        freq_mhz: 2437,
+        sequence: seq,
+        rssi: first_rssi.clamp(-128.0, 127.0) as i8,
+        noise_floor: -90,
+        amplitudes: multi_ap_frame.amplitudes.clone(),
+        phases: multi_ap_frame.phases.clone(),
+    };
+
+    // ── Step 3b: Update frame history and extract features ───────
+    let mut s_write_pre = state.write().await;
+    s_write_pre
+        .frame_history
+        .push_back(frame.amplitudes.clone());
+    if s_write_pre.frame_history.len() > FRAME_HISTORY_CAPACITY {
+        s_write_pre.frame_history.pop_front();
+    }
+    let sample_rate_hz = 1000.0 / tick_ms as f64;
+    let (features, mut classification, breathing_rate_hz, sub_variances, raw_motion) =
+        extract_features_from_frame(&frame, &s_write_pre.frame_history, sample_rate_hz);
+    smooth_and_classify(&mut s_write_pre, &mut classification, raw_motion);
+    adaptive_override(&s_write_pre, &features, &mut classification);
+    drop(s_write_pre);
+
+    // ── Step 4: Build enhanced fields from pipeline result ───────
+    let enhanced_motion = Some(serde_json::json!({
+        "score": enhanced.motion.score,
+        "level": format!("{:?}", enhanced.motion.level),
+        "contributing_bssids": enhanced.motion.contributing_bssids,
+    }));
+
+    let enhanced_breathing = enhanced.breathing.as_ref().map(|b| {
+        serde_json::json!({
+            "rate_bpm": b.rate_bpm,
+            "confidence": b.confidence,
+            "bssid_count": b.bssid_count,
+        })
+    });
+
+    let posture_str = enhanced.posture.map(|p| format!("{p:?}"));
+    let sig_quality_score = Some(enhanced.signal_quality.score);
+    let verdict_str = Some(format!("{:?}", enhanced.verdict));
+    let bssid_n = Some(enhanced.bssid_count);
+
+    // ── Step 5: Update shared state ──────────────────────────────
+    let mut s = state.write().await;
+    s.source = format!("wifi:{ssid}");
+    s.rssi_history.push_back(first_rssi);
+    if s.rssi_history.len() > 60 {
+        s.rssi_history.pop_front();
+    }
+
+    s.tick += 1;
+    let tick = s.tick;
+
+    let motion_score = if classification.motion_level == "active" {
+        0.8
+    } else if classification.motion_level == "present_still" {
+        0.3
+    } else {
+        0.05
+    };
+
+    let raw_vitals = s
+        .vital_detector
+        .process_frame(&frame.amplitudes, &frame.phases);
+    let vitals = smooth_vitals(&mut s, &raw_vitals);
+    s.latest_vitals = vitals.clone();
+
+    let feat_variance = features.variance;
+
+    // ADR-044 §5.2: feed raw features into rolling-P95 estimators before scoring.
+    s.p95_variance.push(features.variance);
+    s.p95_motion_band_power.push(features.motion_band_power);
+    s.p95_spectral_power.push(features.spectral_power);
+
+    // Multi-person estimation with temporal smoothing (EMA α=0.10).
+    let raw_score = compute_person_score(&s, &features);
+    s.smoothed_person_score = s.smoothed_person_score * 0.90 + raw_score * 0.10;
+    let est_persons = if classification.presence {
+        let count = s.person_count();
+        s.prev_person_count = count;
+        count
+    } else {
+        s.prev_person_count = 0;
+        0
+    };
+
+    let mut update = SensingUpdate {
+        msg_type: "sensing_update".to_string(),
+        timestamp: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
+        source: format!("wifi:{ssid}"),
+        tick,
+        nodes: vec![NodeInfo {
+            node_id: 0,
+            rssi_dbm: first_rssi,
+            position: [0.0, 0.0, 0.0],
+            amplitude: multi_ap_frame.amplitudes,
+            subcarrier_count: obs_count,
+            sync: None, // multi-BSSID scan path — no mesh peer
+        }],
+        features,
+        classification,
+        signal_field: generate_signal_field(
+            first_rssi,
+            motion_score,
+            breathing_rate_hz,
+            feat_variance.min(1.0),
+            &sub_variances,
+        ),
+        vital_signs: Some(vitals),
+        enhanced_motion,
+        enhanced_breathing,
+        posture: posture_str,
+        signal_quality_score: sig_quality_score,
+        quality_verdict: verdict_str,
+        bssid_count: bssid_n,
+        pose_keypoints: None,
+        model_status: None,
+        persons: None,
+        estimated_persons: if est_persons > 0 {
+            Some(est_persons)
+        } else {
+            None
+        },
+        node_features: None,
+    };
+
+    // Populate persons from the sensing update (Kalman-smoothed via tracker).
+    let raw_persons = derive_pose_from_sensing(&update);
+    let mut last_tracker_instant = s.last_tracker_instant.take();
+    let tracked = tracker_bridge::tracker_update(
+        &mut s.pose_tracker,
+        &mut last_tracker_instant,
+        raw_persons,
+    );
+    s.last_tracker_instant = last_tracker_instant;
+    if !tracked.is_empty() {
+        update.persons = Some(tracked);
+    }
+
+    if let Ok(json) = serde_json::to_string(&update) {
+        let _ = s.tx.send(json);
+    }
+    s.latest_update = Some(update);
+
+    debug!(
+        "Multi-BSSID tick #{tick}: {obs_count} BSSIDs, quality={:.2}, verdict={:?}",
+        enhanced.signal_quality.score, enhanced.verdict
+    );
+}
+
+/// Windows multi-BSSID WiFi sensing task (ADR-022). Scans via
+/// `netsh wlan show networks mode=bssid` and feeds the shared pipeline.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
     let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
     let mut seq: u32 = 0;
@@ -2231,7 +2422,7 @@ async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
         interval.tick().await;
         seq += 1;
 
-        // ── Step 1: Run multi-BSSID scan via spawn_blocking ──────────
+        // ── Run multi-BSSID scan via spawn_blocking ──────────
         // NetshBssidScanner is not Send, so we run `netsh` and parse
         // the output inside a blocking closure.
         let bssid_scan_result = tokio::task::spawn_blocking(|| {
@@ -2273,179 +2464,68 @@ async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
             }
         };
 
-        let obs_count = observations.len();
+        process_multi_bssid_tick(&state, &mut registry, &mut pipeline, observations, seq, tick_ms)
+            .await;
+    }
+}
 
-        // Derive SSID from the first observation for the source label.
-        let ssid = observations
-            .first()
-            .map(|o| o.ssid.clone())
-            .unwrap_or_else(|| "Unknown".into());
+/// Resolve the `mac_wifi` Swift helper binary: `$MAC_WIFI_HELPER` if set,
+/// otherwise `mac_wifi` on `$PATH`.
+#[cfg(target_os = "macos")]
+fn mac_wifi_helper_path() -> String {
+    std::env::var("MAC_WIFI_HELPER").unwrap_or_else(|_| "mac_wifi".to_string())
+}
 
-        // ── Step 2: Feed observations into registry ──────────────────
-        registry.update(&observations);
-        let multi_ap_frame = registry.to_multi_ap_frame();
+/// macOS multi-BSSID WiFi sensing task (ADR-025). Scans all visible BSSIDs via
+/// the CoreWLAN Swift helper (`mac_wifi --scan-once`) and feeds the shared
+/// pipeline. CoreWLAN scans are slow (~0.3-0.5 Hz); empty scans are skipped
+/// rather than falling back, since macOS has no single-RSSI CLI (`airport` was
+/// removed in macOS 15).
+#[cfg(target_os = "macos")]
+async fn macos_wifi_task(state: SharedState, tick_ms: u64) {
+    use wifi_densepose_wifiscan::MacosCoreWlanScanner;
 
-        // ── Step 3: Run enhanced pipeline ────────────────────────────
-        let enhanced = pipeline.process(&multi_ap_frame);
+    let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
+    let mut seq: u32 = 0;
 
-        // ── Step 4: Build backward-compatible Esp32Frame ─────────────
-        let first_rssi = observations.first().map(|o| o.rssi_dbm).unwrap_or(-80.0);
-        let _first_signal_pct = observations.first().map(|o| o.signal_pct).unwrap_or(40.0);
+    let mut registry = BssidRegistry::new(32, 30);
+    let mut pipeline = WindowsWifiPipeline::new();
 
-        let frame = Esp32Frame {
-            magic: 0xC511_0001,
-            node_id: 0,
-            n_antennas: 1,
-            n_subcarriers: obs_count.min(255) as u8,
-            freq_mhz: 2437,
-            sequence: seq,
-            rssi: first_rssi.clamp(-128.0, 127.0) as i8,
-            noise_floor: -90,
-            amplitudes: multi_ap_frame.amplitudes.clone(),
-            phases: multi_ap_frame.phases.clone(),
+    info!(
+        "macOS CoreWLAN multi-BSSID pipeline active (tick={}ms, max_bssids=32)",
+        tick_ms
+    );
+
+    loop {
+        interval.tick().await;
+        seq += 1;
+
+        // CoreWLAN scan is blocking and the scanner is not Send, so run it
+        // inside a blocking task.
+        let scan_result = tokio::task::spawn_blocking(|| {
+            let scanner = MacosCoreWlanScanner::with_path(mac_wifi_helper_path());
+            scanner.scan_sync().map_err(|e| format!("{e}"))
+        })
+        .await;
+
+        let observations = match scan_result {
+            Ok(Ok(obs)) if !obs.is_empty() => obs,
+            Ok(Ok(_empty)) => {
+                debug!("macOS CoreWLAN scan returned 0 BSSIDs, skipping tick");
+                continue;
+            }
+            Ok(Err(e)) => {
+                warn!("macOS CoreWLAN scan error: {e}");
+                continue;
+            }
+            Err(join_err) => {
+                error!("spawn_blocking panicked: {join_err}");
+                continue;
+            }
         };
 
-        // ── Step 4b: Update frame history and extract features ───────
-        let mut s_write_pre = state.write().await;
-        s_write_pre
-            .frame_history
-            .push_back(frame.amplitudes.clone());
-        if s_write_pre.frame_history.len() > FRAME_HISTORY_CAPACITY {
-            s_write_pre.frame_history.pop_front();
-        }
-        let sample_rate_hz = 1000.0 / tick_ms as f64;
-        let (features, mut classification, breathing_rate_hz, sub_variances, raw_motion) =
-            extract_features_from_frame(&frame, &s_write_pre.frame_history, sample_rate_hz);
-        smooth_and_classify(&mut s_write_pre, &mut classification, raw_motion);
-        adaptive_override(&s_write_pre, &features, &mut classification);
-        drop(s_write_pre);
-
-        // ── Step 5: Build enhanced fields from pipeline result ───────
-        let enhanced_motion = Some(serde_json::json!({
-            "score": enhanced.motion.score,
-            "level": format!("{:?}", enhanced.motion.level),
-            "contributing_bssids": enhanced.motion.contributing_bssids,
-        }));
-
-        let enhanced_breathing = enhanced.breathing.as_ref().map(|b| {
-            serde_json::json!({
-                "rate_bpm": b.rate_bpm,
-                "confidence": b.confidence,
-                "bssid_count": b.bssid_count,
-            })
-        });
-
-        let posture_str = enhanced.posture.map(|p| format!("{p:?}"));
-        let sig_quality_score = Some(enhanced.signal_quality.score);
-        let verdict_str = Some(format!("{:?}", enhanced.verdict));
-        let bssid_n = Some(enhanced.bssid_count);
-
-        // ── Step 6: Update shared state ──────────────────────────────
-        let mut s = state.write().await;
-        s.source = format!("wifi:{ssid}");
-        s.rssi_history.push_back(first_rssi);
-        if s.rssi_history.len() > 60 {
-            s.rssi_history.pop_front();
-        }
-
-        s.tick += 1;
-        let tick = s.tick;
-
-        let motion_score = if classification.motion_level == "active" {
-            0.8
-        } else if classification.motion_level == "present_still" {
-            0.3
-        } else {
-            0.05
-        };
-
-        let raw_vitals = s
-            .vital_detector
-            .process_frame(&frame.amplitudes, &frame.phases);
-        let vitals = smooth_vitals(&mut s, &raw_vitals);
-        s.latest_vitals = vitals.clone();
-
-        let feat_variance = features.variance;
-
-        // ADR-044 §5.2: feed raw features into rolling-P95 estimators before scoring.
-        s.p95_variance.push(features.variance);
-        s.p95_motion_band_power.push(features.motion_band_power);
-        s.p95_spectral_power.push(features.spectral_power);
-
-        // Multi-person estimation with temporal smoothing (EMA α=0.10).
-        let raw_score = compute_person_score(&s, &features);
-        s.smoothed_person_score = s.smoothed_person_score * 0.90 + raw_score * 0.10;
-        let est_persons = if classification.presence {
-            let count = s.person_count();
-            s.prev_person_count = count;
-            count
-        } else {
-            s.prev_person_count = 0;
-            0
-        };
-
-        let mut update = SensingUpdate {
-            msg_type: "sensing_update".to_string(),
-            timestamp: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
-            source: format!("wifi:{ssid}"),
-            tick,
-            nodes: vec![NodeInfo {
-                node_id: 0,
-                rssi_dbm: first_rssi,
-                position: [0.0, 0.0, 0.0],
-                amplitude: multi_ap_frame.amplitudes,
-                subcarrier_count: obs_count,
-                sync: None,  // multi-BSSID scan path — no mesh peer
-            }],
-            features,
-            classification,
-            signal_field: generate_signal_field(
-                first_rssi,
-                motion_score,
-                breathing_rate_hz,
-                feat_variance.min(1.0),
-                &sub_variances,
-            ),
-            vital_signs: Some(vitals),
-            enhanced_motion,
-            enhanced_breathing,
-            posture: posture_str,
-            signal_quality_score: sig_quality_score,
-            quality_verdict: verdict_str,
-            bssid_count: bssid_n,
-            pose_keypoints: None,
-            model_status: None,
-            persons: None,
-            estimated_persons: if est_persons > 0 {
-                Some(est_persons)
-            } else {
-                None
-            },
-            node_features: None,
-        };
-
-        // Populate persons from the sensing update (Kalman-smoothed via tracker).
-        let raw_persons = derive_pose_from_sensing(&update);
-        let mut last_tracker_instant = s.last_tracker_instant.take();
-        let tracked = tracker_bridge::tracker_update(
-            &mut s.pose_tracker,
-            &mut last_tracker_instant,
-            raw_persons,
-        );
-        s.last_tracker_instant = last_tracker_instant;
-        if !tracked.is_empty() {
-            update.persons = Some(tracked);
-        }
-
-        if let Ok(json) = serde_json::to_string(&update) {
-            let _ = s.tx.send(json);
-        }
-        s.latest_update = Some(update);
-
-        debug!(
-            "Multi-BSSID tick #{tick}: {obs_count} BSSIDs, quality={:.2}, verdict={:?}",
-            enhanced.signal_quality.score, enhanced.verdict
-        );
+        process_multi_bssid_tick(&state, &mut registry, &mut pipeline, observations, seq, tick_ms)
+            .await;
     }
 }
 
@@ -2608,6 +2688,29 @@ async fn probe_windows_wifi() -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Probe whether macOS CoreWLAN WiFi sensing is available (ADR-025).
+///
+/// Runs `mac_wifi --probe` and checks for an available interface. On non-macOS
+/// platforms this always returns `false` so the auto-detect chain compiles and
+/// skips the macOS path.
+#[cfg(target_os = "macos")]
+async fn probe_macos_wifi() -> bool {
+    let helper = mac_wifi_helper_path();
+    match tokio::process::Command::new(&helper)
+        .arg("--probe")
+        .output()
+        .await
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).contains("\"available\": true"),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn probe_macos_wifi() -> bool {
+    false
 }
 
 /// Probe if ESP32 is streaming on UDP port
@@ -6431,6 +6534,9 @@ async fn main() {
             } else if probe_windows_wifi().await {
                 info!("  Windows WiFi detected");
                 "wifi"
+            } else if probe_macos_wifi().await {
+                info!("  macOS CoreWLAN WiFi detected");
+                "wifi"
             } else {
                 info!("  No hardware detected, using simulation");
                 "simulate"
@@ -6720,6 +6826,9 @@ async fn main() {
             tokio::spawn(broadcast_tick_task(state.clone(), args.tick_ms));
         }
         "wifi" => {
+            #[cfg(target_os = "macos")]
+            tokio::spawn(macos_wifi_task(state.clone(), args.tick_ms));
+            #[cfg(not(target_os = "macos"))]
             tokio::spawn(windows_wifi_task(state.clone(), args.tick_ms));
         }
         _ => {

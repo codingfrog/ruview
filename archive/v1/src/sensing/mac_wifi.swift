@@ -86,8 +86,20 @@ func stream() {
     }
 }
 
+// Quick availability check (used by the Rust sensing-server auto-detect).
+func probe() {
+    if CWWiFiClient.shared().interface() != nil {
+        print("{\"available\": true}")
+    } else {
+        print("{\"available\": false}")
+    }
+}
+
 func main() {
-    if CommandLine.arguments.contains("--scan-once") {
+    let args = CommandLine.arguments
+    if args.contains("--probe") {
+        probe()
+    } else if args.contains("--scan-once") {
         scanOnce()
     } else {
         stream()
