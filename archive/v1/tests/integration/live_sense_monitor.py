@@ -38,12 +38,14 @@ _ARCHIVE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".
 if _ARCHIVE_ROOT not in sys.path:
     sys.path.insert(0, _ARCHIVE_ROOT)
 
-from v1.src.sensing.rssi_collector import create_collector
+from v1.src.sensing.rssi_collector import MacosMultiApCollector, create_collector
 from v1.src.sensing.feature_extractor import RssiFeatureExtractor
 from v1.src.sensing.classifier import PresenceClassifier
+from v1.src.sensing.multi_ap import aggregate_multi_ap
 
 WINDOW_SEC = 15.0        # Analysis window
 REPORT_INTERVAL = 3.0    # Print classification every N seconds
+MULTI_AP_WINDOW_SEC = 30.0   # Wider window — CoreWLAN scans run at ~0.3-0.5 Hz
 
 
 def parse_args(argv=None):
@@ -73,11 +75,105 @@ def parse_args(argv=None):
         "--motion-threshold", type=float, default=0.05,
         help="Motion-band energy threshold (default: 0.05).",
     )
+    parser.add_argument(
+        "--multi-ap", action="store_true",
+        help="macOS only: scan ALL visible BSSIDs (each AP a pseudo-subcarrier) "
+             "for spatial diversity, instead of polling the single connected AP.",
+    )
+    parser.add_argument(
+        "--scan-interval", type=float, default=2.5,
+        help="Multi-AP only: seconds between CoreWLAN scans (default: 2.5).",
+    )
     return parser.parse_args(argv)
+
+
+def run_multi_ap(args):
+    """macOS multi-AP monitor: fuse presence/motion across all visible BSSIDs."""
+    collector = MacosMultiApCollector(scan_interval_s=args.scan_interval)
+    extractor = RssiFeatureExtractor(window_seconds=MULTI_AP_WINDOW_SEC)
+    classifier = PresenceClassifier(
+        presence_variance_threshold=args.presence_threshold,
+        motion_energy_threshold=args.motion_threshold,
+    )
+
+    print("=" * 65)
+    print("  WiFi-DensePose Live Sensing Monitor — MULTI-AP (ADR-022/025)")
+    print("  Pipeline: MacosMultiApCollector -> per-AP Extractor -> Fusion")
+    print("=" * 65)
+    print(f"  Platform:      {sys.platform}")
+    print(f"  Scan interval: {args.scan_interval}s (~{collector.sample_rate_hz:.2f} Hz)")
+    print(f"  Window:        {MULTI_AP_WINDOW_SEC}s")
+    print()
+    print("  Scanning nearby APs... walk around to perturb the links.")
+    print("  Press Ctrl+C to stop.")
+    print("-" * 65)
+
+    collector.start()
+    try:
+        last_report = 0.0
+        while True:
+            time.sleep(0.5)
+            now = time.time()
+            if now - last_report < REPORT_INTERVAL:
+                continue
+            last_report = now
+
+            ap_samples = collector.get_ap_samples()
+            labels = collector.get_ap_labels()
+            n_seen = len(ap_samples)
+            result = aggregate_multi_ap(
+                ap_samples, ap_labels=labels,
+                extractor=extractor, classifier=classifier,
+            )
+            if result.n_aps == 0:
+                print(f"  [{time.strftime('%H:%M:%S')}] Buffering... "
+                      f"({n_seen} APs seen, need >=4 samples each)")
+                continue
+
+            level_icon = {
+                "absent": "  ", "present_still": "🧍", "active": "🏃",
+            }.get(result.motion_level.value, "??")
+            top_var = result.best_ap_features.variance if result.best_ap_features else 0.0
+            print(
+                f"  [{time.strftime('%H:%M:%S')}] "
+                f"APs: {result.n_aps:2d} active: {result.n_active_aps:2d} | "
+                f"{result.motion_level.value:14s} {level_icon} "
+                f"({result.confidence:.0%}) | "
+                f"top: {result.best_ap_ssid or result.best_ap_key} "
+                f"(var {top_var:.3f})"
+            )
+    except KeyboardInterrupt:
+        print()
+        print("-" * 65)
+        ap_samples = collector.get_ap_samples()
+        result = aggregate_multi_ap(
+            ap_samples, ap_labels=collector.get_ap_labels(),
+            extractor=extractor, classifier=classifier,
+        )
+        print("  SUMMARY")
+        print(f"    APs observed:   {len(ap_samples)}")
+        print(f"    APs classified: {result.n_aps}")
+        print(f"    Active APs:     {result.n_active_aps}")
+        print(f"    Final verdict:  {result.motion_level.value} "
+              f"({result.confidence:.0%})")
+        if result.best_ap_features is not None:
+            print(f"    Top AP:         {result.best_ap_ssid or result.best_ap_key} "
+                  f"(variance {result.best_ap_features.variance:.4f})")
+        print("=" * 65)
+    finally:
+        collector.stop()
 
 
 def main(argv=None):
     args = parse_args(argv)
+
+    if args.multi_ap:
+        try:
+            run_multi_ap(args)
+        except RuntimeError as exc:
+            print(f"\nMulti-AP sensing unavailable: {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
 
     collector = create_collector(
         preferred=args.source,

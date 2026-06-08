@@ -10,6 +10,7 @@ Both share the same WifiSample dataclass and thread-safe ring buffer.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -20,7 +21,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, List, Optional, Protocol, Union
+from typing import Deque, Dict, List, Optional, Protocol, Union
 
 import numpy as np
 
@@ -627,6 +628,36 @@ class WindowsWifiCollector:
 
 
 # ---------------------------------------------------------------------------
+# macOS Swift helper compilation (shared by the macOS collectors)
+# ---------------------------------------------------------------------------
+
+def _compile_mac_wifi(swift_src: str, swift_bin: str) -> None:
+    """Compile ``mac_wifi.swift`` to ``swift_bin`` if the binary is missing.
+
+    Raises ``RuntimeError`` with an actionable message when ``swiftc`` is not
+    installed (Xcode Command Line Tools) or compilation fails.
+    """
+    if os.path.exists(swift_bin):
+        return
+    logger.info("Compiling mac_wifi.swift to %s", swift_bin)
+    try:
+        subprocess.run(
+            ["swiftc", "-O", "-framework", "CoreWLAN", "-framework", "Foundation",
+             "-o", swift_bin, swift_src],
+            check=True, capture_output=True,
+        )
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(
+            f"Failed to compile macOS WiFi utility: {e.stderr.decode('utf-8', 'replace')}"
+        )
+    except FileNotFoundError:
+        raise RuntimeError(
+            "swiftc is not installed. Install Xcode Command Line Tools "
+            "(`xcode-select --install`) to use native macOS WiFi sensing."
+        )
+
+
+# ---------------------------------------------------------------------------
 # macOS WiFi collector (real hardware via Swift CoreWLAN utility)
 # ---------------------------------------------------------------------------
 
@@ -665,17 +696,9 @@ class MacosWifiCollector:
     def start(self) -> None:
         if self._running:
             return
-        
-        # Ensure binary exists
-        import os
-        if not os.path.exists(self.swift_bin):
-            logger.info("Compiling mac_wifi.swift to %s", self.swift_bin)
-            try:
-                subprocess.run(["swiftc", "-O", "-o", self.swift_bin, self.swift_src], check=True, capture_output=True)
-            except subprocess.CalledProcessError as e:
-                raise RuntimeError(f"Failed to compile macOS WiFi utility: {e.stderr.decode('utf-8')}")
-            except FileNotFoundError:
-                raise RuntimeError("swiftc is not installed. Please install Xcode Command Line Tools to use native macOS WiFi sensing.")
+
+        # Ensure the Swift helper binary exists (compiles on first use).
+        _compile_mac_wifi(self.swift_src, self.swift_bin)
 
         self._running = True
         self._thread = threading.Thread(
@@ -758,6 +781,234 @@ class MacosWifiCollector:
         if self._running:
             logger.error("macOS WiFi utility exited unexpectedly. Collector stopped.")
             self._running = False
+
+
+# ---------------------------------------------------------------------------
+# macOS multi-AP scan parsing (ADR-022 / ADR-025)
+# ---------------------------------------------------------------------------
+#
+# A multi-AP scan treats every visible BSSID as a "pseudo-subcarrier": each
+# access point's RSSI responds differently to human movement based on geometry,
+# giving spatial diversity beyond the single connected AP.  The `mac_wifi
+# --scan-once` helper emits one JSON object per BSSID; these functions parse it.
+# The JSON contract matches the Rust `MacosCoreWlanScanner` (ADR-025).
+
+
+@dataclass(frozen=True)
+class ApObservation:
+    """A single per-BSSID observation from a multi-AP scan."""
+
+    bssid: str            # real MAC, or all-zeros when macOS redacts it
+    ssid: str
+    rssi_dbm: float
+    noise_dbm: float
+    channel: int
+    band: str
+    key: str              # stable identity for tracking across scans
+
+
+def _bssid_is_redacted(bssid: str) -> bool:
+    """True when macOS redacted the BSSID (nil / empty / all-zeros)."""
+    if not bssid:
+        return True
+    octets = bssid.split(":")
+    return all(o.strip("0") == "" for o in octets)
+
+
+def ap_key(bssid: str, ssid: str, channel: int) -> str:
+    """Stable identity for an AP across scans.
+
+    Uses the real BSSID when available; otherwise falls back to a synthetic
+    ``ssid:channel`` key (mirrors the synthetic-BSSID behaviour of the Rust
+    adapter). Same-SSID/same-channel APs collapse to one key — documented and
+    rare in practice (mesh networks).
+    """
+    if _bssid_is_redacted(bssid):
+        return f"ssid:{ssid}:ch:{channel}"
+    return bssid.lower()
+
+
+def parse_scan_line(line: str) -> Optional[ApObservation]:
+    """Parse one JSON line from ``mac_wifi --scan-once``; ``None`` if not a
+    valid observation (blank lines, status text, or ``{"error": ...}``)."""
+    line = line.strip()
+    if not line.startswith("{"):
+        return None
+    try:
+        data = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or "error" in data or "rssi" not in data:
+        return None
+    try:
+        rssi = float(data["rssi"])
+    except (TypeError, ValueError):
+        return None
+    ssid = str(data.get("ssid", ""))
+    bssid = str(data.get("bssid", "00:00:00:00:00:00"))
+    try:
+        channel = int(data.get("channel", 0))
+    except (TypeError, ValueError):
+        channel = 0
+    try:
+        noise = float(data.get("noise", -95.0))
+    except (TypeError, ValueError):
+        noise = -95.0
+    return ApObservation(
+        bssid=bssid,
+        ssid=ssid,
+        rssi_dbm=rssi,
+        noise_dbm=noise,
+        channel=channel,
+        band=str(data.get("band", "")),
+        key=ap_key(bssid, ssid, channel),
+    )
+
+
+def parse_scan_output(text: str) -> List[ApObservation]:
+    """Parse the full JSON-lines output of one ``mac_wifi --scan-once`` run."""
+    results: List[ApObservation] = []
+    for line in text.splitlines():
+        obs = parse_scan_line(line)
+        if obs is not None:
+            results.append(obs)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# macOS multi-AP collector (CoreWLAN scanForNetworks via Swift helper)
+# ---------------------------------------------------------------------------
+
+class MacosMultiApCollector:
+    """Multi-AP RSSI collector for macOS (ADR-022 / ADR-025).
+
+    Periodically runs ``mac_wifi --scan-once`` (CoreWLAN ``scanForNetworks``)
+    and maintains a per-BSSID ring buffer of :class:`WifiSample`. Each AP is a
+    pseudo-subcarrier; the multi-AP aggregator (``sensing.multi_ap``) fuses them.
+
+    CoreWLAN scans take ~2-4s, so the effective rate is ~0.3-0.5 Hz — too slow
+    for reliable breathing extraction, but fine for presence/motion over a
+    multi-second window.
+
+    Parameters
+    ----------
+    scan_interval_s : float
+        Target seconds between scans (default 2.5; floored at 0.5).
+    buffer_seconds : int
+        How many seconds of per-AP history to retain (default 120).
+    """
+
+    def __init__(
+        self,
+        scan_interval_s: float = 2.5,
+        buffer_seconds: int = 120,
+    ) -> None:
+        self._interval = max(0.5, scan_interval_s)
+        self._maxlen = max(8, int(buffer_seconds / self._interval) + 4)
+        self._ap_buffers: Dict[str, RingBuffer] = {}
+        self._ap_ssid: Dict[str, str] = {}
+        self._lock = threading.Lock()
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        self.swift_src = os.path.join(base_dir, "mac_wifi.swift")
+        self.swift_bin = os.path.join(base_dir, "mac_wifi")
+
+    @property
+    def sample_rate_hz(self) -> float:
+        return 1.0 / self._interval
+
+    # -- public API ----------------------------------------------------------
+
+    def scan_once(self) -> List[ApObservation]:
+        """Run a single CoreWLAN scan and return one observation per BSSID."""
+        _compile_mac_wifi(self.swift_src, self.swift_bin)
+        result = subprocess.run(
+            [self.swift_bin, "--scan-once"],
+            capture_output=True, text=True, timeout=15.0,
+        )
+        return parse_scan_output(result.stdout)
+
+    def start(self) -> None:
+        if self._running:
+            return
+        _compile_mac_wifi(self.swift_src, self.swift_bin)
+        self._running = True
+        self._thread = threading.Thread(
+            target=self._sample_loop, daemon=True, name="mac-multiap-collector"
+        )
+        self._thread.start()
+        logger.info(
+            "MacosMultiApCollector started (scan every %.1fs)", self._interval
+        )
+
+    def stop(self) -> None:
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=max(2.0, self._interval + 1.0))
+            self._thread = None
+        logger.info("MacosMultiApCollector stopped")
+
+    def get_ap_samples(self) -> Dict[str, List[WifiSample]]:
+        """Per-AP RSSI time series, keyed by stable AP identity."""
+        with self._lock:
+            return {key: buf.get_all() for key, buf in self._ap_buffers.items()}
+
+    def get_ap_labels(self) -> Dict[str, str]:
+        """Map of AP key -> SSID for display."""
+        with self._lock:
+            return dict(self._ap_ssid)
+
+    def get_samples(self, n: Optional[int] = None) -> List[WifiSample]:
+        """Single-series view (strongest AP) for WifiCollector compatibility."""
+        aps = self.get_ap_samples()
+        if not aps:
+            return []
+        best = max(
+            aps.values(),
+            key=lambda s: (len(s), sum(x.rssi_dbm for x in s) / len(s) if s else -200.0),
+        )
+        return best[-n:] if (n is not None and n < len(best)) else best
+
+    # -- internals -----------------------------------------------------------
+
+    def _sample_loop(self) -> None:
+        while self._running:
+            t0 = time.monotonic()
+            try:
+                observations = self.scan_once()
+                ts = time.time()
+                seen: set[str] = set()
+                for obs in observations:
+                    if obs.key in seen:
+                        continue  # dedupe collapsed APs within one scan
+                    seen.add(obs.key)
+                    self._append(obs, ts)
+            except Exception:
+                logger.exception("Error during macOS multi-AP scan")
+            elapsed = time.monotonic() - t0
+            sleep_time = max(0.0, self._interval - elapsed)
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
+    def _append(self, obs: ApObservation, ts: float) -> None:
+        link_quality = max(0.0, min(1.0, (obs.rssi_dbm + 100.0) / 60.0))
+        sample = WifiSample(
+            timestamp=ts,
+            rssi_dbm=obs.rssi_dbm,
+            noise_dbm=obs.noise_dbm,
+            link_quality=link_quality,
+            tx_bytes=0,
+            rx_bytes=0,
+            retry_count=0,
+            interface=obs.key,
+        )
+        with self._lock:
+            if obs.key not in self._ap_buffers:
+                self._ap_buffers[obs.key] = RingBuffer(self._maxlen)
+            self._ap_ssid[obs.key] = obs.ssid
+            self._ap_buffers[obs.key].append(sample)
 
 
 # ---------------------------------------------------------------------------
