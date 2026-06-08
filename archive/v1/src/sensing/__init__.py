@@ -22,12 +22,15 @@ are required.
 """
 
 from v1.src.sensing.rssi_collector import (
+    ApObservation,
     LinuxWifiCollector,
+    MacosMultiApCollector,
     MacosWifiCollector,
     SimulatedCollector,
     WindowsWifiCollector,
     WifiSample,
     create_collector,
+    parse_scan_output,
 )
 from v1.src.sensing.feature_extractor import (
     RssiFeatureExtractor,
@@ -43,14 +46,21 @@ from v1.src.sensing.backend import (
     CommodityBackend,
     Capability,
 )
+from v1.src.sensing.multi_ap import (
+    MultiApResult,
+    aggregate_multi_ap,
+)
 
 __all__ = [
+    "ApObservation",
     "LinuxWifiCollector",
+    "MacosMultiApCollector",
     "MacosWifiCollector",
     "SimulatedCollector",
     "WindowsWifiCollector",
     "WifiSample",
     "create_collector",
+    "parse_scan_output",
     "RssiFeatureExtractor",
     "RssiFeatures",
     "PresenceClassifier",
@@ -59,4 +69,6 @@ __all__ = [
     "SensingBackend",
     "CommodityBackend",
     "Capability",
+    "MultiApResult",
+    "aggregate_multi_ap",
 ]
